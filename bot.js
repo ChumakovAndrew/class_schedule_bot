@@ -9,7 +9,9 @@ import {
   getStudentsByGroup,
 } from './utils/knutdClient.js';
 import {
+  countUsers,
   getCompleteUserSettings,
+  getScheduleCacheStats,
   getScheduleCache,
   initDatabase,
   listUniqueCompleteUserSettings,
@@ -181,6 +183,16 @@ async function savePartialSettings(chatId, patch) {
 
 async function getCompleteSettings(chatId) {
   return getCompleteUserSettings(chatId);
+}
+
+function logStorageStats(context = 'Storage') {
+  const cacheStats = getScheduleCacheStats();
+
+  console.log(
+    `${context}: ${countUsers()} user(s) saved, ` +
+    `${cacheStats.entries} cached schedule(s), ` +
+    `${cacheStats.lessons} cached lesson(s)`
+  );
 }
 
 async function showFaculties(chatId) {
@@ -442,10 +454,12 @@ async function handleCallback(callbackQuery) {
 
     try {
       await refreshScheduleCache(settings);
+      logStorageStats('Registration finished');
       await sendMessage(chatId, 'Налаштування збережено.', inlineKeyboard([
         [{ text: 'Розклад на сьогодні', callback_data: 'today:show' }],
       ]));
     } catch (error) {
+      logStorageStats('Registration finished');
       await sendMessage(chatId, 'Налаштування збережено, але зараз не вдалося оновити кеш. Спробуй натиснути "Розклад" трохи пізніше.');
     }
   }
@@ -493,6 +507,7 @@ async function poll() {
 
 async function start() {
   console.log('Bot starting...');
+  logStorageStats('Startup');
   startDailyRefreshScheduler();
   console.log('Bot started');
   await poll();

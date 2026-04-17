@@ -231,6 +231,30 @@ function getCompleteUserSettings(chatId) {
   return isCompleteSettings(settings) ? settings : null;
 }
 
+function countUsers() {
+  const row = requireDb().prepare('SELECT COUNT(*) AS count FROM users').get();
+  return row.count;
+}
+
+function getScheduleCacheStats() {
+  const rows = requireDb().prepare('SELECT lessons_json FROM schedule_cache').all();
+
+  return rows.reduce((stats, row) => {
+    let lessonsCount = 0;
+
+    try {
+      lessonsCount = JSON.parse(row.lessons_json || '[]').length;
+    } catch {
+      lessonsCount = 0;
+    }
+
+    return {
+      entries: stats.entries + 1,
+      lessons: stats.lessons + lessonsCount,
+    };
+  }, { entries: 0, lessons: 0 });
+}
+
 function listCompleteUserSettings() {
   const rows = requireDb().prepare(`
     SELECT * FROM users
@@ -341,7 +365,9 @@ function saveScheduleRefreshFailure(settings, error) {
 
 export {
   cacheKeyFromSettings,
+  countUsers,
   getCompleteUserSettings,
+  getScheduleCacheStats,
   getScheduleCache,
   getUserSettings,
   initDatabase,
