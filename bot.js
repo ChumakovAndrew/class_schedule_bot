@@ -200,6 +200,17 @@ function msUntilNextWeeklyRefresh() {
   return targetTime.getTime() - kyivTime.getTime();
 }
 
+function msUntilNextDailyRefresh() {
+  const { hour, minute, second } = getKyivTimeParts();
+  const currentSeconds = hour * 60 * 60 + minute * 60 + second;
+  const targetSeconds = DAILY_REFRESH_HOUR * 60 * 60;
+  const secondsUntilTarget = currentSeconds < targetSeconds
+    ? targetSeconds - currentSeconds
+    : 24 * 60 * 60 - currentSeconds + targetSeconds;
+
+  return secondsUntilTarget * 1000;
+}
+
 function delay(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
