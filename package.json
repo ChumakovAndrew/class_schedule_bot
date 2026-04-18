@@ -6,7 +6,7 @@
   "scripts": {
     "start": "node bot.js",
     "bot": "node bot.js",
-    "test": "node --check bot.js && node --check utils/knutdClient.js && node --check utils/parsers/parsers.js && node --check utils/storage/sqliteStore.js"
+    "test": "node --check bot.js && node --check utils/knutdClient.js && node --check utils/parsers/parsers.js && node --check utils/storage/sqliteStore.js && node --check utils/logger.js"
   },
   "author": "",
   "license": "ISC",

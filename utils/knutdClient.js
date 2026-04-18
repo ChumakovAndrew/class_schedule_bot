@@ -2,11 +2,13 @@ import axios from 'axios';
 import * as cheerio from 'cheerio';
 
 import { parseScheduleTable, parseSelectOptions } from './parsers/parsers.js';
+import { logRequest } from './logger.js';
 
 const BASE_URL = 'https://osvita.knutd.edu.ua';
 const STUDENT_TIMETABLE_PATH = '/time-table/student';
 
 async function getInitialPage() {
+  logRequest(`${BASE_URL}${STUDENT_TIMETABLE_PATH}`);
   const response = await axios.get(`${BASE_URL}${STUDENT_TIMETABLE_PATH}`, {
     headers: {
       'User-Agent': 'Mozilla/5.0',
@@ -43,6 +45,7 @@ async function postFilterForm({
     'TimeTableForm[studentId]': String(studentId),
   });
 
+  logRequest(`${BASE_URL}${STUDENT_TIMETABLE_PATH}?type=0`);
   const response = await axios.post(
     `${BASE_URL}${STUDENT_TIMETABLE_PATH}?type=0`,
     form.toString(),
@@ -106,7 +109,31 @@ async function getSchedule({ facultyId, course, groupId, studentId }) {
   };
 }
 
+async function getAllStudents(courses = [1, 2, 3, 4, 5, 6]) {
+  const faculties = await getFaculties();
+  const allStudents = [];
+
+  for (const faculty of faculties) {
+    for (const course of courses) {
+      const groups = await getGroupsByFacultyAndCourse({ facultyId: faculty.id, course });
+      // Note: groups are cached in refreshStudentsCache
+      for (const group of groups) {
+        const students = await getStudentsByGroup({ facultyId: faculty.id, course, groupId: group.id });
+        allStudents.push({
+          faculty,
+          course,
+          group,
+          students,
+        });
+      }
+    }
+  }
+
+  return allStudents;
+}
+
 export {
+  getAllStudents,
   getFaculties,
   getGroupsByFacultyAndCourse,
   getInitialPage,

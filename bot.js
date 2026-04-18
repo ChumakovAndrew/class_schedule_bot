@@ -7,18 +7,24 @@ import {
   getGroupsByFacultyAndCourse,
   getSchedule,
   getStudentsByGroup,
+  getAllStudents,
 } from './utils/knutdClient.js';
 import {
   countUsers,
   getCompleteUserSettings,
+  getGroupsCache,
   getScheduleCacheStats,
   getScheduleCache,
+  getStudentsCache,
   initDatabase,
   listUniqueCompleteUserSettings,
+  saveGroupsCache,
   savePartialUserSettings,
   saveScheduleCache,
   saveScheduleRefreshFailure,
+  saveStudentsCache,
 } from './utils/storage/sqliteStore.js';
+import { logParsingStart, logParsingEnd } from './utils/logger.js';
 
 function loadEnvFile(filePath = '.env') {
   if (!fs.existsSync(filePath)) return;
@@ -64,7 +70,43 @@ initDatabase({
   legacyScheduleCacheFile: LEGACY_SCHEDULE_CACHE_FILE,
 });
 
+async function refreshStudentsCache() {
+  console.log('Refreshing groups and students cache...');
+  logParsingStart();
+  try {
+    const faculties = await getFaculties();
+    for (const faculty of faculties) {
+      await delay(2000); // Delay between faculties
+      for (const course of COURSE_LIST) {
+        await delay(1000); // Delay between courses
+        const groups = await getGroupsByFacultyAndCourse({ facultyId: faculty.id, course });
+        saveGroupsCache(faculty.id, course, groups);
+        for (const group of groups) {
+          await delay(500); // Delay between groups
+          const students = await getStudentsByGroup({ facultyId: faculty.id, course, groupId: group.id });
+          saveStudentsCache(faculty.id, course, group.id, students);
+        }
+      }
+    }
+    console.log('Groups and students cache refreshed successfully');
+    logParsingEnd();
+  } catch (error) {
+    console.error('Failed to refresh groups and students cache:', error.message);
+    logParsingEnd();
+  }
+}
+
+// Refresh students cache on startup
+refreshStudentsCache();
+
+// Refresh students cache weekly on Sunday at 5 AM Kyiv time
+setTimeout(() => {
+  refreshStudentsCache();
+  setInterval(refreshStudentsCache, 7 * 24 * 60 * 60 * 1000); // Every 7 days
+}, msUntilNextWeeklyRefresh());
+
 let updateOffset = 0;
+const chatQueues = new Map();
 
 function rowsFromItems(items, action) {
   return items.map(item => ([
@@ -133,15 +175,29 @@ function getKyivTimeParts(date = new Date()) {
   );
 }
 
-function msUntilNextDailyRefresh() {
-  const { hour, minute, second } = getKyivTimeParts();
-  const currentSeconds = hour * 60 * 60 + minute * 60 + second;
-  const targetSeconds = DAILY_REFRESH_HOUR * 60 * 60;
-  const secondsUntilTarget = currentSeconds < targetSeconds
-    ? targetSeconds - currentSeconds
-    : 24 * 60 * 60 - currentSeconds + targetSeconds;
+function msUntilNextWeeklyRefresh() {
+  const now = new Date();
+  const kyivTime = new Date(now.toLocaleString('en-US', { timeZone: TIMEZONE }));
+  const dayOfWeek = kyivTime.getDay(); // 0 = Sunday
+  const hour = kyivTime.getHours();
+  const minute = kyivTime.getMinutes();
+  const second = kyivTime.getSeconds();
 
-  return secondsUntilTarget * 1000;
+  const targetDay = 0; // Sunday
+  const targetHour = DAILY_REFRESH_HOUR; // 5
+  const targetMinute = 0;
+  const targetSecond = 0;
+
+  let daysUntilTarget = (targetDay - dayOfWeek + 7) % 7;
+  if (daysUntilTarget === 0 && (hour > targetHour || (hour === targetHour && minute >= targetMinute))) {
+    daysUntilTarget = 7; // Next Sunday
+  }
+
+  const targetTime = new Date(kyivTime);
+  targetTime.setDate(kyivTime.getDate() + daysUntilTarget);
+  targetTime.setHours(targetHour, targetMinute, targetSecond, 0);
+
+  return targetTime.getTime() - kyivTime.getTime();
 }
 
 function delay(ms) {
@@ -222,10 +278,20 @@ async function showCourses(chatId) {
 }
 
 async function showGroups(chatId, settings) {
-  const groups = await getGroupsByFacultyAndCourse({
-    facultyId: settings.faculty.id,
-    course: settings.course,
-  });
+  let groups;
+
+  const cached = getGroupsCache(settings.faculty.id, settings.course);
+  if (cached) {
+    groups = cached.groups;
+  } else {
+    // Fallback: parse if not cached
+    console.log(`Groups not cached for faculty ${settings.faculty.id}, course ${settings.course}. Parsing...`);
+    groups = await getGroupsByFacultyAndCourse({
+      facultyId: settings.faculty.id,
+      course: settings.course,
+    });
+    saveGroupsCache(settings.faculty.id, settings.course, groups);
+  }
 
   if (!groups.length) {
     await sendMessage(chatId, 'Для цього факультету та курсу групи не знайдено.');
@@ -240,11 +306,21 @@ async function showGroups(chatId, settings) {
 }
 
 async function showStudents(chatId, settings) {
-  const students = await getStudentsByGroup({
-    facultyId: settings.faculty.id,
-    course: settings.course,
-    groupId: settings.group.id,
-  });
+  let students;
+
+  const cached = getStudentsCache(settings.faculty.id, settings.course, settings.group.id);
+  if (cached) {
+    students = cached.students;
+  } else {
+    // Fallback: parse if not cached
+    console.log(`Students not cached for faculty ${settings.faculty.id}, course ${settings.course}, group ${settings.group.id}. Parsing...`);
+    students = await getStudentsByGroup({
+      facultyId: settings.faculty.id,
+      course: settings.course,
+      groupId: settings.group.id,
+    });
+    saveStudentsCache(settings.faculty.id, settings.course, settings.group.id, students);
+  }
 
   if (!students.length) {
     await sendMessage(chatId, 'Для цієї групи студентів не знайдено.');
@@ -485,6 +561,38 @@ async function handleUpdate(update) {
   }
 }
 
+function getUpdateChatId(update) {
+  const chatId = update.message?.chat?.id || update.callback_query?.message?.chat?.id;
+
+  return chatId ? String(chatId) : null;
+}
+
+function enqueueUpdate(update) {
+  const chatId = getUpdateChatId(update);
+
+  if (!chatId) {
+    void handleUpdate(update).catch(error => {
+      console.error('Queued update error without chat:', error.message);
+    });
+    return;
+  }
+
+  const previous = chatQueues.get(chatId) || Promise.resolve();
+  const next = previous
+    .catch(() => {})
+    .then(() => handleUpdate(update))
+    .catch(error => {
+      console.error(`Queued update error for chat ${chatId}:`, error.message);
+    })
+    .finally(() => {
+      if (chatQueues.get(chatId) === next) {
+        chatQueues.delete(chatId);
+      }
+    });
+
+  chatQueues.set(chatId, next);
+}
+
 async function poll() {
   while (true) {
     try {
@@ -496,7 +604,7 @@ async function poll() {
 
       for (const update of updates) {
         updateOffset = update.update_id + 1;
-        await handleUpdate(update);
+        enqueueUpdate(update);
       }
     } catch (error) {
       console.error('Polling error:', error.message);

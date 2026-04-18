@@ -111,6 +111,23 @@ function initDatabase({
       last_refresh_error TEXT,
       last_refresh_at TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS students_cache (
+      cache_key TEXT PRIMARY KEY,
+      faculty_id TEXT NOT NULL,
+      course INTEGER NOT NULL,
+      group_id TEXT NOT NULL,
+      students_json TEXT NOT NULL DEFAULT '[]',
+      fetched_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS groups_cache (
+      cache_key TEXT PRIMARY KEY,
+      faculty_id TEXT NOT NULL,
+      course INTEGER NOT NULL,
+      groups_json TEXT NOT NULL DEFAULT '[]',
+      fetched_at TEXT NOT NULL
+    );
   `);
 
   migrateLegacyJsonOnce({ legacyUserSettingsFile, legacyScheduleCacheFile });
@@ -363,16 +380,95 @@ function saveScheduleRefreshFailure(settings, error) {
   });
 }
 
+function studentsCacheKey(facultyId, course, groupId) {
+  return `${facultyId}:${course}:${groupId}`;
+}
+
+function saveStudentsCache(facultyId, course, groupId, students) {
+  const cacheKey = studentsCacheKey(facultyId, course, groupId);
+
+  requireDb().prepare(`
+    INSERT INTO students_cache (
+      cache_key, faculty_id, course, group_id, students_json, fetched_at
+    ) VALUES (
+      @cacheKey, @facultyId, @course, @groupId, @studentsJson, @fetchedAt
+    )
+    ON CONFLICT(cache_key) DO UPDATE SET
+      students_json = excluded.students_json,
+      fetched_at = excluded.fetched_at
+  `).run({
+    cacheKey,
+    facultyId,
+    course,
+    groupId,
+    studentsJson: JSON.stringify(students),
+    fetchedAt: nowIso(),
+  });
+}
+
+function getStudentsCache(facultyId, course, groupId) {
+  const cacheKey = studentsCacheKey(facultyId, course, groupId);
+  const row = requireDb().prepare('SELECT students_json, fetched_at FROM students_cache WHERE cache_key = ?').get(cacheKey);
+
+  if (!row) return null;
+
+  return {
+    students: JSON.parse(row.students_json),
+    fetchedAt: row.fetched_at,
+  };
+}
+
+function groupsCacheKey(facultyId, course) {
+  return `${facultyId}:${course}`;
+}
+
+function saveGroupsCache(facultyId, course, groups) {
+  const cacheKey = groupsCacheKey(facultyId, course);
+
+  requireDb().prepare(`
+    INSERT INTO groups_cache (
+      cache_key, faculty_id, course, groups_json, fetched_at
+    ) VALUES (
+      @cacheKey, @facultyId, @course, @groupsJson, @fetchedAt
+    )
+    ON CONFLICT(cache_key) DO UPDATE SET
+      groups_json = excluded.groups_json,
+      fetched_at = excluded.fetched_at
+  `).run({
+    cacheKey,
+    facultyId,
+    course,
+    groupsJson: JSON.stringify(groups),
+    fetchedAt: nowIso(),
+  });
+}
+
+function getGroupsCache(facultyId, course) {
+  const cacheKey = groupsCacheKey(facultyId, course);
+  const row = requireDb().prepare('SELECT groups_json, fetched_at FROM groups_cache WHERE cache_key = ?').get(cacheKey);
+
+  if (!row) return null;
+
+  return {
+    groups: JSON.parse(row.groups_json),
+    fetchedAt: row.fetched_at,
+  };
+}
+
 export {
   cacheKeyFromSettings,
   countUsers,
   getCompleteUserSettings,
+  getGroupsCache,
   getScheduleCacheStats,
   getScheduleCache,
+  getStudentsCache,
   getUserSettings,
   initDatabase,
   listUniqueCompleteUserSettings,
+  saveGroupsCache,
   savePartialUserSettings,
   saveScheduleCache,
   saveScheduleRefreshFailure,
+  saveStudentsCache,
 };

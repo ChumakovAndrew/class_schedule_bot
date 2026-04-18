@@ -130,4 +130,4 @@ This command checks the syntax of the main JavaScript files without running the 
 
 ## Contact
 
-Add author information or contact details here if needed.
+Email andrew.chumakov12@gmail.com
