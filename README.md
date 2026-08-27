@@ -63,7 +63,7 @@ npm run bot
 
 After startup, the bot waits for messages from Telegram. The user can:
 
-- press the `Розклад` button to get the current schedule
+- press the `Розклад` button to choose a weekday from the active schedule week
 - press the `Перереєстрація` button to update faculty, course, group, or student
 
 On first registration, the bot asks the user to:

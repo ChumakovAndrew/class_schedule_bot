@@ -13,6 +13,7 @@ import {
   countUsers,
   getCompleteUserSettings,
   getGroupsCache,
+  getUserSettings,
   getScheduleCacheStats,
   getScheduleCache,
   getStudentsCache,
@@ -57,6 +58,15 @@ const BUTTON_TODAY = 'Розклад';
 const BUTTON_SETUP = 'Перереєстрація';
 const DAILY_REFRESH_HOUR = 5;
 const DAILY_REFRESH_DELAY_MS = 5000;
+const GROUPS_PER_PAGE = 20;
+const GROUP_COLUMNS = 2;
+const SCHEDULE_WEEKDAYS = [
+  { name: 'Понеділок' },
+  { name: 'Вівторок' },
+  { name: 'Середа' },
+  { name: 'Четвер' },
+  { name: 'П’ятниця' },
+];
 const LEGACY_USER_SETTINGS_FILE = 'data/user-settings.json';
 const LEGACY_SCHEDULE_CACHE_FILE = 'data/schedule-cache.json';
 
@@ -107,6 +117,7 @@ setTimeout(() => {
 
 let updateOffset = 0;
 const chatQueues = new Map();
+const setupMessageIds = new Map();
 
 function rowsFromItems(items, action) {
   return items.map(item => ([
@@ -115,6 +126,37 @@ function rowsFromItems(items, action) {
       callback_data: `${action}:${item.id}`,
     },
   ]));
+}
+
+function groupKeyboard(groups, page) {
+  const pageCount = Math.ceil(groups.length / GROUPS_PER_PAGE);
+  const safePage = Math.min(Math.max(page, 0), pageCount - 1);
+  const pageGroups = groups.slice(
+    safePage * GROUPS_PER_PAGE,
+    (safePage + 1) * GROUPS_PER_PAGE
+  );
+  const rows = [];
+
+  for (let index = 0; index < pageGroups.length; index += GROUP_COLUMNS) {
+    rows.push(pageGroups.slice(index, index + GROUP_COLUMNS).map(group => ({
+      text: group.name,
+      callback_data: `group:${group.id}`,
+    })));
+  }
+
+  if (pageCount > 1) {
+    rows.push([
+      ...(safePage > 0
+        ? [{ text: '←', callback_data: `groups:${safePage - 1}` }]
+        : []),
+      { text: `${safePage + 1}/${pageCount}`, callback_data: 'groups:current' },
+      ...(safePage < pageCount - 1
+        ? [{ text: '→', callback_data: `groups:${safePage + 1}` }]
+        : []),
+    ]);
+  }
+
+  return inlineKeyboard(rows);
 }
 
 function inlineKeyboard(rows) {
@@ -157,6 +199,48 @@ function getTodayDate() {
     month: '2-digit',
     year: 'numeric',
   }).format(new Date());
+}
+
+function formatScheduleDate(date) {
+  return new Intl.DateTimeFormat('uk-UA', {
+    timeZone: 'UTC',
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+  }).format(date);
+}
+
+function getActiveScheduleWeek(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: TIMEZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+  }).formatToParts(date);
+  const values = Object.fromEntries(
+    parts
+      .filter(part => part.type !== 'literal')
+      .map(part => [part.type, Number(part.value)])
+  );
+  const kyivDate = new Date(Date.UTC(values.year, values.month - 1, values.day));
+  const dayOfWeek = kyivDate.getUTCDay();
+  const daysSinceMonday = (dayOfWeek + 6) % 7;
+  const daysUntilActiveMonday = dayOfWeek === 0 || dayOfWeek === 6
+    ? 7 - daysSinceMonday
+    : -daysSinceMonday;
+  const monday = new Date(kyivDate);
+
+  monday.setUTCDate(monday.getUTCDate() + daysUntilActiveMonday);
+
+  return SCHEDULE_WEEKDAYS.map((weekday, index) => {
+    const scheduleDate = new Date(monday);
+    scheduleDate.setUTCDate(monday.getUTCDate() + index);
+
+    return {
+      ...weekday,
+      date: formatScheduleDate(scheduleDate),
+    };
+  });
 }
 
 function getKyivTimeParts(date = new Date()) {
@@ -237,6 +321,55 @@ async function sendMessage(chatId, text, options = {}) {
   });
 }
 
+async function sendSetupMessage(chatId, text, options = {}) {
+  const message = await sendMessage(chatId, text, options);
+  const messageIds = setupMessageIds.get(chatId) || new Set();
+
+  messageIds.add(message.message_id);
+  setupMessageIds.set(chatId, messageIds);
+  return message;
+}
+
+async function deleteMessage(chatId, messageId) {
+  return telegram('deleteMessage', {
+    chat_id: chatId,
+    message_id: messageId,
+  });
+}
+
+async function clearSetupMessages(chatId) {
+  const messageIds = setupMessageIds.get(chatId);
+  setupMessageIds.delete(chatId);
+
+  if (!messageIds) return;
+
+  for (const messageId of messageIds) {
+    try {
+      await deleteMessage(chatId, messageId);
+    } catch (error) {
+      console.warn(`Could not delete setup message ${messageId} in chat ${chatId}:`, error.message);
+    }
+  }
+}
+
+async function beginSetup(chatId, triggerMessageId = null) {
+  await clearSetupMessages(chatId);
+  setupMessageIds.set(
+    chatId,
+    new Set(triggerMessageId ? [triggerMessageId] : [])
+  );
+}
+
+async function editMessage(chatId, messageId, text, options = {}) {
+  return telegram('editMessageText', {
+    chat_id: chatId,
+    message_id: messageId,
+    text,
+    parse_mode: 'HTML',
+    ...options,
+  });
+}
+
 async function answerCallbackQuery(callbackQueryId, text = '') {
   return telegram('answerCallbackQuery', {
     callback_query_id: callbackQueryId,
@@ -266,11 +399,11 @@ async function showFaculties(chatId) {
   const faculties = await getFaculties();
 
   if (!faculties.length) {
-    await sendMessage(chatId, 'Не вдалося знайти список факультетів. Спробуй пізніше.');
+    await sendSetupMessage(chatId, 'Не вдалося знайти список факультетів. Спробуй пізніше.');
     return;
   }
 
-  await sendMessage(
+  await sendSetupMessage(
     chatId,
     'Обери факультет:',
     inlineKeyboard(rowsFromItems(faculties, 'faculty'))
@@ -285,10 +418,10 @@ async function showCourses(chatId) {
     },
   ]));
 
-  await sendMessage(chatId, 'Обери курс:', inlineKeyboard(rows));
+  await sendSetupMessage(chatId, 'Обери курс:', inlineKeyboard(rows));
 }
 
-async function showGroups(chatId, settings) {
+async function showGroups(chatId, settings, page = 0, messageId = null) {
   let groups;
 
   const cached = getGroupsCache(settings.faculty.id, settings.course);
@@ -305,15 +438,22 @@ async function showGroups(chatId, settings) {
   }
 
   if (!groups.length) {
-    await sendMessage(chatId, 'Для цього факультету та курсу групи не знайдено.');
+    await sendSetupMessage(chatId, 'Для цього факультету та курсу групи не знайдено.');
     return;
   }
 
-  await sendMessage(
-    chatId,
-    'Обери групу:',
-    inlineKeyboard(rowsFromItems(groups, 'group'))
-  );
+  const pageCount = Math.ceil(groups.length / GROUPS_PER_PAGE);
+  const safePage = Math.min(Math.max(page, 0), pageCount - 1);
+  const text = pageCount > 1
+    ? `Обери групу (сторінка ${safePage + 1} з ${pageCount}):`
+    : 'Обери групу:';
+  const keyboard = groupKeyboard(groups, safePage);
+
+  if (messageId) {
+    await editMessage(chatId, messageId, text, keyboard);
+  } else {
+    await sendSetupMessage(chatId, text, keyboard);
+  }
 }
 
 async function showStudents(chatId, settings) {
@@ -334,11 +474,11 @@ async function showStudents(chatId, settings) {
   }
 
   if (!students.length) {
-    await sendMessage(chatId, 'Для цієї групи студентів не знайдено.');
+    await sendSetupMessage(chatId, 'Для цієї групи студентів не знайдено.');
     return;
   }
 
-  await sendMessage(
+  await sendSetupMessage(
     chatId,
     'Обери студента:',
     inlineKeyboard(rowsFromItems(students, 'student'))
@@ -434,7 +574,7 @@ function formatLesson(lesson) {
   ].join('\n');
 }
 
-async function showTodaySchedule(chatId) {
+async function showScheduleMenu(chatId) {
   const settings = await getCompleteSettings(chatId);
 
   if (!settings) {
@@ -444,23 +584,49 @@ async function showTodaySchedule(chatId) {
     return;
   }
 
-  const today = getTodayDate();
-  const lessons = await getScheduleFromCacheOrFallback(settings);
-  const todayLessons = lessons.filter(lesson => lesson.date === today);
+  const weekdays = getActiveScheduleWeek();
+  const rows = weekdays.map(weekday => ([{
+    text: `${weekday.name}, ${weekday.date}`,
+    callback_data: `schedule:${weekday.date}`,
+  }]));
 
-  if (!todayLessons.length) {
-    await sendMessage(chatId, `На сьогодні (${today}) занять не знайдено.`);
+  await sendMessage(
+    chatId,
+    `Обери день навчального тижня ${weekdays[0].date}–${weekdays.at(-1).date}:`,
+    inlineKeyboard(rows)
+  );
+}
+
+async function showScheduleForDate(chatId, date) {
+  const settings = await getCompleteSettings(chatId);
+
+  if (!settings) {
+    await sendMessage(chatId, 'Спочатку потрібно обрати факультет, курс, групу та студента.', inlineKeyboard([
+      [{ text: 'Почати налаштування', callback_data: 'setup:start' }],
+    ]));
+    return;
+  }
+
+  const lessons = await getScheduleFromCacheOrFallback(settings);
+  const dateLessons = lessons.filter(lesson => lesson.date === date);
+
+  if (!dateLessons.length) {
+    await sendMessage(chatId, `На ${date} занять не знайдено.`);
     return;
   }
 
   const text = [
-    `<b>Розклад на ${escapeHtml(today)}</b>`,
+    `<b>Розклад на ${escapeHtml(date)}</b>`,
     `${escapeHtml(settings.group.name)}, ${escapeHtml(settings.student.name)}`,
     '',
-    todayLessons.map(formatLesson).join('\n\n'),
+    dateLessons.map(formatLesson).join('\n\n'),
   ].join('\n');
 
   await sendMessage(chatId, text);
+}
+
+async function showTodaySchedule(chatId) {
+  await showScheduleForDate(chatId, getTodayDate());
 }
 
 async function handleCommand(message) {
@@ -468,16 +634,23 @@ async function handleCommand(message) {
   const text = message.text?.trim();
 
   if (text === '/start' || text === '/setup' || text === BUTTON_SETUP) {
+    await beginSetup(chatId, message.message_id);
+
     const setupMessage = text === '/start'
       ? 'Кнопки додано. Можна швидко відкрити розклад або пройти реєстрацію заново.'
       : 'Починаю перереєстрацію. Кнопки залишаються внизу чату.';
 
-    await sendMessage(chatId, setupMessage);
+    await sendSetupMessage(chatId, setupMessage);
     await showFaculties(chatId);
     return;
   }
 
-  if (text === '/today' || text === BUTTON_TODAY) {
+  if (text === BUTTON_TODAY) {
+    await showScheduleMenu(chatId);
+    return;
+  }
+
+  if (text === '/today') {
     await showTodaySchedule(chatId);
     return;
   }
@@ -493,12 +666,20 @@ async function handleCallback(callbackQuery) {
   await answerCallbackQuery(callbackQuery.id);
 
   if (action === 'setup') {
+    await beginSetup(chatId, callbackQuery.message.message_id);
     await showFaculties(chatId);
     return;
   }
 
   if (action === 'today') {
     await showTodaySchedule(chatId);
+    return;
+  }
+
+  if (action === 'schedule') {
+    if (!/^\d{2}\.\d{2}\.\d{4}$/.test(value)) return;
+
+    await showScheduleForDate(chatId, value);
     return;
   }
 
@@ -523,6 +704,24 @@ async function handleCallback(callbackQuery) {
     return;
   }
 
+  if (action === 'groups') {
+    if (value === 'current') return;
+
+    const settings = getUserSettings(chatId);
+    if (!settings?.faculty?.id || !settings?.course) {
+      await showFaculties(chatId);
+      return;
+    }
+
+    await showGroups(
+      chatId,
+      settings,
+      Number(value),
+      callbackQuery.message.message_id
+    );
+    return;
+  }
+
   if (action === 'group') {
     const settings = await savePartialSettings(chatId, {
       group: { id: value, name: buttonText || value },
@@ -537,14 +736,14 @@ async function handleCallback(callbackQuery) {
       student: { id: value, name: buttonText || value },
     });
 
+    await clearSetupMessages(chatId);
     await sendMessage(chatId, 'Готово. Завантажую розклад у кеш...');
 
     try {
       await refreshScheduleCache(settings);
       logStorageStats('Registration finished');
-      await sendMessage(chatId, 'Налаштування збережено.', inlineKeyboard([
-        [{ text: 'Розклад на сьогодні', callback_data: 'today:show' }],
-      ]));
+      await sendMessage(chatId, 'Налаштування збережено.');
+      await showTodaySchedule(chatId);
     } catch (error) {
       logStorageStats('Registration finished');
       await sendMessage(chatId, 'Налаштування збережено, але зараз не вдалося оновити кеш. Спробуй натиснути "Розклад" трохи пізніше.');
