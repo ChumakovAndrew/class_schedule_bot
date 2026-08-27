@@ -128,9 +128,48 @@ function initDatabase({
       groups_json TEXT NOT NULL DEFAULT '[]',
       fetched_at TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS broadcasts (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      admin_chat_id TEXT NOT NULL,
+      message_text TEXT NOT NULL,
+      message_type TEXT NOT NULL DEFAULT 'text',
+      file_id TEXT,
+      status TEXT NOT NULL DEFAULT 'draft',
+      total_count INTEGER NOT NULL DEFAULT 0,
+      sent_count INTEGER NOT NULL DEFAULT 0,
+      failed_count INTEGER NOT NULL DEFAULT 0,
+      blocked_count INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT
+    );
+
+    CREATE TABLE IF NOT EXISTS broadcast_recipients (
+      broadcast_id INTEGER NOT NULL,
+      chat_id TEXT NOT NULL,
+      status TEXT NOT NULL DEFAULT 'pending',
+      error TEXT,
+      sent_at TEXT,
+      PRIMARY KEY (broadcast_id, chat_id),
+      FOREIGN KEY (broadcast_id) REFERENCES broadcasts(id) ON DELETE CASCADE
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_broadcast_recipients_pending
+      ON broadcast_recipients (broadcast_id, status);
   `);
 
+  ensureColumn('broadcasts', 'message_type', "TEXT NOT NULL DEFAULT 'text'");
+  ensureColumn('broadcasts', 'file_id', 'TEXT');
+
   migrateLegacyJsonOnce({ legacyUserSettingsFile, legacyScheduleCacheFile });
+}
+
+function ensureColumn(tableName, columnName, definition) {
+  const columns = db.pragma(`table_info(${tableName})`);
+  if (columns.some(column => column.name === columnName)) return;
+
+  db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definition}`);
 }
 
 function requireDb() {
@@ -251,6 +290,146 @@ function getCompleteUserSettings(chatId) {
 function countUsers() {
   const row = requireDb().prepare('SELECT COUNT(*) AS count FROM users').get();
   return row.count;
+}
+
+function rowToBroadcast(row) {
+  if (!row) return null;
+
+  return {
+    id: row.id,
+    adminChatId: row.admin_chat_id,
+    messageText: row.message_text,
+    messageType: row.message_type || 'text',
+    fileId: row.file_id || null,
+    status: row.status,
+    totalCount: row.total_count,
+    sentCount: row.sent_count,
+    failedCount: row.failed_count,
+    blockedCount: row.blocked_count,
+    createdAt: row.created_at,
+    startedAt: row.started_at,
+    completedAt: row.completed_at,
+  };
+}
+
+function createBroadcast(adminChatId, messageText, messageType = 'text', fileId = null) {
+  const database = requireDb();
+  const createdAt = nowIso();
+
+  return database.transaction(() => {
+    const open = database.prepare(`
+      SELECT * FROM broadcasts
+      WHERE status IN ('draft', 'running')
+      ORDER BY id DESC LIMIT 1
+    `).get();
+
+    if (open) return { broadcast: rowToBroadcast(open), created: false };
+
+    const recipients = database.prepare('SELECT chat_id FROM users ORDER BY chat_id').all();
+    const result = database.prepare(`
+      INSERT INTO broadcasts (
+        admin_chat_id, message_text, message_type, file_id,
+        status, total_count, created_at
+      ) VALUES (?, ?, ?, ?, 'draft', ?, ?)
+    `).run(adminChatId, messageText, messageType, fileId, recipients.length, createdAt);
+    const broadcastId = Number(result.lastInsertRowid);
+    const addRecipient = database.prepare(`
+      INSERT INTO broadcast_recipients (broadcast_id, chat_id)
+      VALUES (?, ?)
+    `);
+
+    for (const recipient of recipients) {
+      addRecipient.run(broadcastId, recipient.chat_id);
+    }
+
+    return {
+      broadcast: getBroadcast(broadcastId),
+      created: true,
+    };
+  })();
+}
+
+function getBroadcast(broadcastId) {
+  const row = requireDb().prepare('SELECT * FROM broadcasts WHERE id = ?').get(broadcastId);
+  return rowToBroadcast(row);
+}
+
+function getLatestBroadcast() {
+  const row = requireDb().prepare('SELECT * FROM broadcasts ORDER BY id DESC LIMIT 1').get();
+  return rowToBroadcast(row);
+}
+
+function listRunningBroadcasts() {
+  return requireDb().prepare(`
+    SELECT * FROM broadcasts WHERE status = 'running' ORDER BY id
+  `).all().map(rowToBroadcast);
+}
+
+function startBroadcast(broadcastId) {
+  requireDb().prepare(`
+    UPDATE broadcasts
+    SET status = 'running', started_at = COALESCE(started_at, ?)
+    WHERE id = ? AND status = 'draft'
+  `).run(nowIso(), broadcastId);
+
+  return getBroadcast(broadcastId);
+}
+
+function cancelBroadcast(broadcastId) {
+  requireDb().prepare(`
+    UPDATE broadcasts
+    SET status = 'cancelled', completed_at = ?
+    WHERE id = ? AND status IN ('draft', 'running')
+  `).run(nowIso(), broadcastId);
+
+  return getBroadcast(broadcastId);
+}
+
+function getNextBroadcastRecipient(broadcastId) {
+  return requireDb().prepare(`
+    SELECT chat_id FROM broadcast_recipients
+    WHERE broadcast_id = ? AND status = 'pending'
+    ORDER BY chat_id LIMIT 1
+  `).get(broadcastId) || null;
+}
+
+function updateBroadcastRecipient(broadcastId, chatId, status, error = null) {
+  const database = requireDb();
+
+  database.transaction(() => {
+    database.prepare(`
+      UPDATE broadcast_recipients
+      SET status = ?, error = ?, sent_at = ?
+      WHERE broadcast_id = ? AND chat_id = ? AND status = 'pending'
+    `).run(status, error, status === 'sent' ? nowIso() : null, broadcastId, chatId);
+
+    database.prepare(`
+      UPDATE broadcasts SET
+        sent_count = (
+          SELECT COUNT(*) FROM broadcast_recipients
+          WHERE broadcast_id = ? AND status = 'sent'
+        ),
+        failed_count = (
+          SELECT COUNT(*) FROM broadcast_recipients
+          WHERE broadcast_id = ? AND status = 'failed'
+        ),
+        blocked_count = (
+          SELECT COUNT(*) FROM broadcast_recipients
+          WHERE broadcast_id = ? AND status = 'blocked'
+        )
+      WHERE id = ?
+    `).run(broadcastId, broadcastId, broadcastId, broadcastId);
+  })();
+}
+
+function completeBroadcast(broadcastId) {
+  requireDb().prepare(`
+    UPDATE broadcasts
+    SET status = 'completed', completed_at = ?
+    WHERE id = ? AND status = 'running'
+  `).run(nowIso(), broadcastId);
+
+  return getBroadcast(broadcastId);
 }
 
 function getScheduleCacheStats() {
@@ -457,18 +636,27 @@ function getGroupsCache(facultyId, course) {
 
 export {
   cacheKeyFromSettings,
+  cancelBroadcast,
+  completeBroadcast,
   countUsers,
+  createBroadcast,
+  getBroadcast,
   getCompleteUserSettings,
   getGroupsCache,
+  getLatestBroadcast,
+  getNextBroadcastRecipient,
   getScheduleCacheStats,
   getScheduleCache,
   getStudentsCache,
   getUserSettings,
   initDatabase,
+  listRunningBroadcasts,
   listUniqueCompleteUserSettings,
   saveGroupsCache,
   savePartialUserSettings,
   saveScheduleCache,
   saveScheduleRefreshFailure,
   saveStudentsCache,
+  startBroadcast,
+  updateBroadcastRecipient,
 };

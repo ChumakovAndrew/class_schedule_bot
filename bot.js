@@ -10,20 +10,29 @@ import {
   getAllStudents,
 } from './utils/knutdClient.js';
 import {
+  cancelBroadcast,
+  completeBroadcast,
   countUsers,
+  createBroadcast,
+  getBroadcast,
   getCompleteUserSettings,
   getGroupsCache,
+  getLatestBroadcast,
+  getNextBroadcastRecipient,
   getUserSettings,
   getScheduleCacheStats,
   getScheduleCache,
   getStudentsCache,
   initDatabase,
+  listRunningBroadcasts,
   listUniqueCompleteUserSettings,
   saveGroupsCache,
   savePartialUserSettings,
   saveScheduleCache,
   saveScheduleRefreshFailure,
   saveStudentsCache,
+  startBroadcast,
+  updateBroadcastRecipient,
 } from './utils/storage/sqliteStore.js';
 import { logParsingStart, logParsingEnd } from './utils/logger.js';
 
@@ -52,6 +61,12 @@ loadEnvFile();
 
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const API_URL = BOT_TOKEN ? `https://api.telegram.org/bot${BOT_TOKEN}` : null;
+const ADMIN_CHAT_IDS = new Set(
+  (process.env.ADMIN_CHAT_IDS || '')
+    .split(/[\s,]+/)
+    .map(value => value.trim())
+    .filter(Boolean)
+);
 const COURSE_LIST = [1, 2, 3, 4, 5, 6];
 const TIMEZONE = 'Europe/Kiev';
 const BUTTON_TODAY = 'Розклад';
@@ -60,6 +75,7 @@ const DAILY_REFRESH_HOUR = 5;
 const DAILY_REFRESH_DELAY_MS = 5000;
 const GROUPS_PER_PAGE = 20;
 const GROUP_COLUMNS = 2;
+const BROADCAST_DELAY_MS = 50;
 const SCHEDULE_WEEKDAYS = [
   { name: 'Понеділок' },
   { name: 'Вівторок' },
@@ -118,6 +134,7 @@ setTimeout(() => {
 let updateOffset = 0;
 const chatQueues = new Map();
 const setupMessageIds = new Map();
+const processingBroadcastIds = new Set();
 
 function rowsFromItems(items, action) {
   return items.map(item => ([
@@ -311,6 +328,20 @@ async function telegram(method, payload) {
   return response.data.result;
 }
 
+function isAdmin(userId) {
+  return ADMIN_CHAT_IDS.has(String(userId));
+}
+
+function telegramErrorDetails(error) {
+  const data = error.response?.data;
+
+  return {
+    code: data?.error_code || null,
+    description: data?.description || error.message || String(error),
+    retryAfter: Number(data?.parameters?.retry_after) || null,
+  };
+}
+
 async function sendMessage(chatId, text, options = {}) {
   return telegram('sendMessage', {
     chat_id: chatId,
@@ -319,6 +350,135 @@ async function sendMessage(chatId, text, options = {}) {
     ...(!options.reply_markup ? mainKeyboard() : {}),
     ...options,
   });
+}
+
+async function sendBroadcastMessage(chatId, text) {
+  return telegram('sendMessage', {
+    chat_id: chatId,
+    text,
+    parse_mode: 'HTML',
+  });
+}
+
+async function sendBroadcastPhoto(chatId, fileId, caption = '') {
+  return telegram('sendPhoto', {
+    chat_id: chatId,
+    photo: fileId,
+    ...(caption ? { caption, parse_mode: 'HTML' } : {}),
+  });
+}
+
+async function sendBroadcastContent(chatId, broadcast) {
+  if (broadcast.messageType === 'photo') {
+    return sendBroadcastPhoto(chatId, broadcast.fileId, broadcast.messageText);
+  }
+
+  return sendBroadcastMessage(chatId, broadcast.messageText);
+}
+
+function formatBroadcastStatus(broadcast) {
+  if (!broadcast) return 'Розсилок ще не було.';
+
+  const processed = broadcast.sentCount + broadcast.failedCount + broadcast.blockedCount;
+  const statusLabels = {
+    draft: 'очікує підтвердження',
+    running: 'виконується',
+    completed: 'завершена',
+    cancelled: 'скасована',
+  };
+
+  return [
+    `<b>Розсилка #${broadcast.id}</b>`,
+    `Тип: ${broadcast.messageType === 'photo' ? 'фото' : 'текст'}`,
+    `Статус: ${statusLabels[broadcast.status] || escapeHtml(broadcast.status)}`,
+    `Оброблено: ${processed}/${broadcast.totalCount}`,
+    `Успішно: ${broadcast.sentCount}`,
+    `Заблокували бота: ${broadcast.blockedCount}`,
+    `Помилки: ${broadcast.failedCount}`,
+  ].join('\n');
+}
+
+async function sendBroadcastReport(broadcast) {
+  try {
+    await sendMessage(broadcast.adminChatId, formatBroadcastStatus(broadcast));
+  } catch (error) {
+    console.error(`Could not send broadcast #${broadcast.id} report:`, error.message);
+  }
+}
+
+async function deliverBroadcastMessage(chatId, broadcast) {
+  const broadcastId = broadcast.id;
+
+  while (getBroadcast(broadcastId)?.status === 'running') {
+    try {
+      await sendBroadcastContent(chatId, broadcast);
+      return { status: 'sent', error: null };
+    } catch (error) {
+      const details = telegramErrorDetails(error);
+
+      if (details.code === 429 && details.retryAfter) {
+        await delay(details.retryAfter * 1000);
+        continue;
+      }
+
+      return {
+        status: details.code === 403 ? 'blocked' : 'failed',
+        error: details.description,
+      };
+    }
+  }
+
+  return null;
+}
+
+async function processBroadcast(broadcastId) {
+  if (processingBroadcastIds.has(broadcastId)) return;
+  processingBroadcastIds.add(broadcastId);
+
+  try {
+    while (true) {
+      const broadcast = getBroadcast(broadcastId);
+      if (!broadcast || broadcast.status !== 'running') return;
+
+      const recipient = getNextBroadcastRecipient(broadcastId);
+      if (!recipient) {
+        const completed = completeBroadcast(broadcastId);
+        console.log(`Broadcast #${broadcastId} completed`);
+        await sendBroadcastReport(completed);
+        return;
+      }
+
+      const result = await deliverBroadcastMessage(
+        recipient.chat_id,
+        broadcast
+      );
+      if (!result) return;
+
+      updateBroadcastRecipient(
+        broadcastId,
+        recipient.chat_id,
+        result.status,
+        result.error
+      );
+      await delay(BROADCAST_DELAY_MS);
+    }
+  } catch (error) {
+    console.error(`Broadcast #${broadcastId} worker failed:`, error.message);
+    setTimeout(() => {
+      if (getBroadcast(broadcastId)?.status === 'running') {
+        void processBroadcast(broadcastId);
+      }
+    }, 3000);
+  } finally {
+    processingBroadcastIds.delete(broadcastId);
+  }
+}
+
+function resumeRunningBroadcasts() {
+  for (const broadcast of listRunningBroadcasts()) {
+    console.log(`Resuming broadcast #${broadcast.id}`);
+    void processBroadcast(broadcast.id);
+  }
 }
 
 async function sendSetupMessage(chatId, text, options = {}) {
@@ -629,9 +789,114 @@ async function showTodaySchedule(chatId) {
   await showScheduleForDate(chatId, getTodayDate());
 }
 
+async function handleBroadcastCommand(message) {
+  const chatId = String(message.chat.id);
+  const commandText = message.text || message.caption || '';
+  const match = commandText.match(/^\/broadcast(?:@\w+)?(?:\s+([\s\S]+))?$/);
+  const photoMessage = message.photo?.length
+    ? message
+    : message.reply_to_message?.photo?.length
+      ? message.reply_to_message
+      : null;
+  const photos = photoMessage?.photo || [];
+  const fileId = photos.at(-1)?.file_id || null;
+  const commandCaption = match?.[1]?.trim();
+  const originalCaption = photoMessage === message.reply_to_message
+    ? photoMessage.caption?.trim()
+    : null;
+  const broadcastText = commandCaption || originalCaption || '';
+  const messageType = fileId ? 'photo' : 'text';
+
+  if (!broadcastText && messageType === 'text') {
+    await sendMessage(
+      chatId,
+      'Формат: <code>/broadcast текст повідомлення</code> або відповідь командою <code>/broadcast</code> на фото.'
+    );
+    return;
+  }
+
+  const maxLength = messageType === 'photo' ? 1000 : 4000;
+  if (broadcastText.length > maxLength) {
+    await sendMessage(chatId, `Повідомлення завелике. Максимум — ${maxLength} символів.`);
+    return;
+  }
+
+  const { broadcast, created } = createBroadcast(
+    chatId,
+    broadcastText,
+    messageType,
+    fileId
+  );
+
+  if (!created) {
+    await sendMessage(
+      chatId,
+      `Спочатку заверши або скасуй розсилку #${broadcast.id}.\n\n${formatBroadcastStatus(broadcast)}`
+    );
+    return;
+  }
+
+  try {
+    await sendMessage(chatId, '<b>Попередній перегляд розсилки:</b>');
+    await sendBroadcastContent(chatId, broadcast);
+    await sendMessage(
+      chatId,
+      `Надіслати це повідомлення ${broadcast.totalCount} користувачам?`,
+      inlineKeyboard([[
+        { text: '✅ Підтвердити', callback_data: `broadcast_confirm:${broadcast.id}` },
+        { text: '❌ Скасувати', callback_data: `broadcast_cancel:${broadcast.id}` },
+      ]])
+    );
+  } catch (error) {
+    cancelBroadcast(broadcast.id);
+    const details = telegramErrorDetails(error);
+    await sendMessage(
+      chatId,
+      `Не вдалося показати повідомлення. Перевір HTML-розмітку.\n${escapeHtml(details.description)}`
+    );
+  }
+}
+
+async function handleBroadcastStatusCommand(chatId) {
+  await sendMessage(chatId, formatBroadcastStatus(getLatestBroadcast()));
+}
+
+async function handleBroadcastCancelCommand(chatId) {
+  const broadcast = getLatestBroadcast();
+
+  if (!broadcast || !['draft', 'running'].includes(broadcast.status)) {
+    await sendMessage(chatId, 'Немає активної розсилки для скасування.');
+    return;
+  }
+
+  const cancelled = cancelBroadcast(broadcast.id);
+  await sendMessage(chatId, `Розсилку #${broadcast.id} скасовано.\n\n${formatBroadcastStatus(cancelled)}`);
+}
+
 async function handleCommand(message) {
   const chatId = String(message.chat.id);
-  const text = message.text?.trim();
+  const text = (message.text || message.caption)?.trim();
+
+  if (/^\/broadcast(?:@\w+)?(?:\s|$)/.test(text) ||
+      /^\/broadcast_(?:status|cancel)(?:@\w+)?$/.test(text)) {
+    if (!isAdmin(message.from?.id)) {
+      await sendMessage(chatId, 'Ця команда доступна лише адміністратору.');
+      return;
+    }
+
+    if (/^\/broadcast_status(?:@\w+)?$/.test(text)) {
+      await handleBroadcastStatusCommand(chatId);
+      return;
+    }
+
+    if (/^\/broadcast_cancel(?:@\w+)?$/.test(text)) {
+      await handleBroadcastCancelCommand(chatId);
+      return;
+    }
+
+    await handleBroadcastCommand(message);
+    return;
+  }
 
   if (text === '/start' || text === '/setup' || text === BUTTON_SETUP) {
     await beginSetup(chatId, message.message_id);
@@ -664,6 +929,45 @@ async function handleCallback(callbackQuery) {
   const buttonText = getButtonText(callbackQuery);
 
   await answerCallbackQuery(callbackQuery.id);
+
+  if (action === 'broadcast_confirm' || action === 'broadcast_cancel') {
+    if (!isAdmin(callbackQuery.from?.id)) {
+      await sendMessage(chatId, 'Ця дія доступна лише адміністратору.');
+      return;
+    }
+
+    const broadcastId = Number(value);
+    const broadcast = Number.isInteger(broadcastId) ? getBroadcast(broadcastId) : null;
+
+    if (!broadcast) {
+      await sendMessage(chatId, 'Розсилку не знайдено.');
+      return;
+    }
+
+    if (action === 'broadcast_cancel') {
+      const cancelled = cancelBroadcast(broadcastId);
+      await editMessage(
+        chatId,
+        callbackQuery.message.message_id,
+        formatBroadcastStatus(cancelled),
+        { reply_markup: { inline_keyboard: [] } }
+      );
+      return;
+    }
+
+    const started = startBroadcast(broadcastId);
+    await editMessage(
+      chatId,
+      callbackQuery.message.message_id,
+      formatBroadcastStatus(started),
+      { reply_markup: { inline_keyboard: [] } }
+    );
+
+    if (started.status === 'running') {
+      void processBroadcast(broadcastId);
+    }
+    return;
+  }
 
   if (action === 'setup') {
     await beginSetup(chatId, callbackQuery.message.message_id);
@@ -753,7 +1057,7 @@ async function handleCallback(callbackQuery) {
 
 async function handleUpdate(update) {
   try {
-    if (update.message?.text) {
+    if (update.message?.text || /^\/broadcast(?:@\w+)?(?:\s|$)/.test(update.message?.caption || '')) {
       await handleCommand(update.message);
       return;
     }
@@ -825,8 +1129,12 @@ async function poll() {
 
 async function start() {
   console.log('Bot starting...');
+  if (!ADMIN_CHAT_IDS.size) {
+    console.warn('ADMIN_CHAT_IDS is not configured; broadcast commands are disabled');
+  }
   logStorageStats('Startup');
   startDailyRefreshScheduler();
+  resumeRunningBroadcasts();
   console.log('Bot started');
   await poll();
 }

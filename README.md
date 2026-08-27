@@ -45,6 +45,7 @@ npm install
 
 ```env
 BOT_TOKEN=123456789:ABCdefGhIJKlmNoPQRstuVwxyz
+ADMIN_CHAT_IDS=123456789
 ```
 
 ## Running the Bot
@@ -74,6 +75,35 @@ On first registration, the bot asks the user to:
 4. choose a student
 
 After that, the complete user settings are saved in the local database.
+
+## Admin Broadcasts
+
+Set one or more Telegram user IDs in `ADMIN_CHAT_IDS` (comma-separated), then use:
+
+- `/broadcast message` — preview and prepare a message for all saved users
+- `/broadcast_status` — show the latest broadcast progress
+- `/broadcast_cancel` — cancel a draft or running broadcast
+
+Every broadcast requires confirmation with an inline button. Progress and recipients are stored in SQLite, so a running broadcast resumes after a bot restart without resending messages that were already delivered. Broadcast text supports Telegram HTML formatting.
+
+### Broadcasting a photo
+
+The bot reuses Telegram's `file_id`, so photo files are not downloaded to the server.
+
+Option 1 — reply to a photo:
+
+1. Send a photo to the bot, optionally with a caption.
+2. Reply to that photo with `/broadcast`.
+3. To replace the original caption, reply with `/broadcast new caption`.
+4. Check the preview and press `Підтвердити`.
+
+Option 2 — use the photo caption directly:
+
+1. Attach a photo.
+2. Enter `/broadcast caption text` in its caption.
+3. Send the photo, check the preview, and confirm it.
+
+A photo caption is optional and supports Telegram HTML. Its maximum configured length is 1000 characters. The text-only broadcast limit is 4000 characters.
 
 ## Cache Behavior
 
